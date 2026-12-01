@@ -321,7 +321,12 @@ extension PlaybackViewModel {
         wkHLSEarlyTaskVideoId = nil
         #endif
         isLoading = false
+        suppressControlsAutoHide = false
+        #if os(tvOS)
+        pendingTVToggleEcho = nil
+        #endif
         #if canImport(UIKit)
+        remoteCommandGeneration &+= 1
         UIApplication.shared.isIdleTimerDisabled = false
         updateNowPlayingPlayback()
         // Deregister from the global command center so a suspended VM never
@@ -336,6 +341,19 @@ extension PlaybackViewModel {
         center.nextTrackCommand.removeTarget(nil)
         center.previousTrackCommand.removeTarget(nil)
         #endif
+    }
+
+    /// Rebinds remote command targets and the rate observer after a transient
+    /// `suspend()` (such as visiting a Channel screen while paused) without
+    /// starting playback.
+    public func rebindAfterSuspend() {
+        guard player.currentItem != nil else { return }
+        playerLog.notice("[resume] rebindAfterSuspend() — currentVideo=\(self.currentVideo?.id ?? "nil")")
+        #if canImport(UIKit)
+        setupRemoteCommandCenter()
+        updateNowPlayingPlayback()
+        #endif
+        setupRateObserver()
     }
 
     /// Resumes playback after a `suspend()`. If the player has no current item
@@ -1189,7 +1207,12 @@ extension PlaybackViewModel {
         // load() calls replaceCurrentItem(nil) when a different video is requested.
         parkedVideoId = currentVideo?.id
         isPlaying = false
+        suppressControlsAutoHide = false
+        #if os(tvOS)
+        pendingTVToggleEcho = nil
+        #endif
         #if canImport(UIKit)
+        remoteCommandGeneration &+= 1
         do {
             try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         } catch {

@@ -482,6 +482,7 @@ extension PlayerControlsOverlay {
         ) {
             playPauseIcon
         }
+        .accessibilityLabel(vm.videoEnded ? "Replay" : (vm.isPlaying ? "Pause" : "Play"))
         #else
         Button {
             vm.togglePlayPause()

@@ -100,6 +100,7 @@ public struct PlayerView: View {
     @FocusState var sleepTimerPickerFocused: Bool
     @FocusState var captionPickerFocused: Bool
     @FocusState var audioTrackPickerFocused: Bool
+    @FocusState var descriptionSheetFocused: Bool
     @FocusState var skipToastButtonFocused: Bool
     #endif
 

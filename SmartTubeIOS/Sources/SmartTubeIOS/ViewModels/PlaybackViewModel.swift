@@ -423,6 +423,29 @@ public final class PlaybackViewModel {
     #if canImport(UIKit)
     nonisolated(unsafe) var cachedArtwork: UIImage? = nil
     @ObservationIgnored var cachedArtworkVideoID: String? = nil
+    /// Monotonically incremented whenever `MPRemoteCommandCenter` targets are
+    /// bound, suspended, or stopped so stale queued callbacks cannot fire after
+    /// teardown and restart a parked/suspended `AVPlayerItem`.
+    @ObservationIgnored var remoteCommandGeneration: Int = 0
+    #endif
+
+    /// Set while a player submenu overlay is visible so `showControls()` (e.g.
+    /// from an `MPRemoteCommandCenter`-only Play/Pause) does not re-arm the
+    /// auto-hide timer behind the open menu.
+    @ObservationIgnored var suppressControlsAutoHide: Bool = false
+
+    #if os(tvOS)
+    /// Delivery channel for a physical Apple TV Play/Pause toggle event.
+    enum TVPlayPauseSource: Equatable {
+        case uiPress
+        case remoteCommandCenter
+    }
+
+    /// Maximum event-timestamp delta within which a cross-channel Play/Pause
+    /// toggle is correlated one-for-one as an echo of the same physical press.
+    static let tvPlayPauseDedupWindow: Duration = .milliseconds(250)
+
+    @ObservationIgnored var pendingTVToggleEcho: (source: TVPlayPauseSource, time: ContinuousClock.Instant)?
     #endif
 
     // MARK: - Dependencies

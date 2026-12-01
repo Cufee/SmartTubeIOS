@@ -34,6 +34,9 @@ extension PlaybackViewModel {
     }
 
     func scheduleControlsHide() {
+        // Keep transport controls visible while a submenu overlay is open so an
+        // MPRemoteCommandCenter-only Play/Pause cannot re-arm auto-hide behind it.
+        guard !suppressControlsAutoHide else { return }
         // UI-testing: when --uitesting-show-controls is active, controls must never
         // auto-hide so XCUITest can always click player.nextBtn. Any call that restarts
         // the timer (e.g. from readyToPlay → showControls()) is suppressed here.

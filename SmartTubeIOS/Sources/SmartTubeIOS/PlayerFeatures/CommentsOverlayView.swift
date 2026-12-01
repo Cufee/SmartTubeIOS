@@ -15,6 +15,7 @@ struct CommentsOverlayView: View {
     let onDismiss: () -> Void
     #if os(tvOS)
     var focusNamespace: Namespace.ID
+    @FocusState private var closeButtonFocused: Bool
     #endif
     var accessibilityId: String? = nil
 
@@ -34,6 +35,10 @@ struct CommentsOverlayView: View {
                             .padding(12)
                     }
                     .buttonStyle(.plain)
+                    #if os(tvOS)
+                    .focused($closeButtonFocused)
+                    .prefersDefaultFocus(in: focusNamespace)
+                    #endif
                     Spacer()
                     Text("Comments")
                         .fontWeight(.semibold)
@@ -66,6 +71,11 @@ struct CommentsOverlayView: View {
             #if os(tvOS)
             .focusScope(focusNamespace)
             .onExitCommand { onDismiss() }
+            .task {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard !Task.isCancelled else { return }
+                closeButtonFocused = true
+            }
             #endif
             .padding(.horizontal, 8)
             .safeAreaPadding(.horizontal)

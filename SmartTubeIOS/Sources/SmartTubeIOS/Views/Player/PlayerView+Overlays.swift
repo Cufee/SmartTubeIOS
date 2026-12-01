@@ -244,6 +244,10 @@ extension PlayerView {
                             .padding(12)
                     }
                     .buttonStyle(.plain)
+                    #if os(tvOS)
+                    .focused($descriptionSheetFocused)
+                    .prefersDefaultFocus(in: descriptionOverlayNamespace)
+                    #endif
                     Spacer()
                     Text("Description")
                         .fontWeight(.semibold)

@@ -103,6 +103,14 @@ extension PlayerView {
                 PlayerAVLayerView(player: vm.player, videoGravity: store.settings.videoGravityMode.avGravity)
                     .ignoresSafeArea()
                     .accessibilityHidden(true)
+                TVRemotePlayPauseOverlay(isEnabled: isVisible) {
+                    swipeLog.notice(
+                        "[tv] TVRemotePlayPauseOverlay fired — isPlaying=\(vm.isPlaying) isAnyOverlayVisible=\(isAnyOverlayVisible) playerFocused=\(playerFocused)"
+                    )
+                    vm.handleTVPlayPausePress()
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
                 if vm.isAudioOnlyMode {
                     audioOnlyThumbnailOverlay
                 }
@@ -399,53 +407,11 @@ extension PlayerView {
                     highlightedControl = .playPause
                 }
             }
-            .onPlayPauseCommand { vm.togglePlayPause() }
             .onExitCommand {
                 swipeLog.notice(
                     "[tv] onExitCommand — showMoreMenu=\(showMoreMenu) showQuality=\(showQualityPicker) showSpeed=\(showSpeedPicker) showSleep=\(showSleepTimerPicker) showCaption=\(showCaptionPicker) showAudio=\(showAudioTrackPicker) showDesc=\(showDescriptionSheet) showComments=\(showCommentsSheet) highlighted=\(String(describing: highlightedControl)) controlsVisible=\(vm.controlsVisible)"
                 )
-                // Dismiss any open overlay first — Menu/Back is the tvOS dismiss convention.
-                if showMoreMenu {
-                    showMoreMenu = false
-                    return
-                }
-                if showQualityPicker {
-                    showQualityPicker = false
-                    return
-                }
-                if showSpeedPicker {
-                    showSpeedPicker = false
-                    return
-                }
-                if showSleepTimerPicker {
-                    showSleepTimerPicker = false
-                    return
-                }
-                if showCaptionPicker {
-                    showCaptionPicker = false
-                    return
-                }
-                if showAudioTrackPicker {
-                    showAudioTrackPicker = false
-                    return
-                }
-                if showDescriptionSheet {
-                    showDescriptionSheet = false
-                    return
-                }
-                if showCommentsSheet {
-                    showCommentsSheet = false
-                    return
-                }
-                if highlightedControl != nil {
-                    // Esc/Menu from nav mode → exit nav mode, controls stay until timer.
-                    highlightedControl = nil
-                } else if vm.controlsVisible {
-                    vm.toggleControls()
-                } else {
-                    vm.stop()
-                    dismiss()
-                }
+                handleTVExitCommand()
             }
             .onChange(of: playerFocused) { _, focused in
                 swipeLog.notice("[tv] playerFocused changed → \(focused) isAnyOverlayVisible=\(isAnyOverlayVisible)")
@@ -532,15 +498,26 @@ extension PlayerView {
                     audioTrackPickerFocused = false
                 }
             }
-            .onChange(of: vm.currentToastSegment) { _, segment in
+            .task(id: showDescriptionSheet) {
+                swipeLog.notice("[tv] showDescriptionSheet changed → \(showDescriptionSheet)")
+                if showDescriptionSheet {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    guard !Task.isCancelled, showDescriptionSheet else { return }
+                    descriptionSheetFocused = true
+                    swipeLog.notice("[tv] descriptionSheetFocused set → true")
+                } else {
+                    descriptionSheetFocused = false
+                }
+            }
+            .task(id: vm.currentToastSegment?.id) {
+                let segment = vm.currentToastSegment
                 swipeLog.notice(
                     "[tv] currentToastSegment changed → \(segment == nil ? "nil" : segment!.category.rawValue)")
                 if segment != nil {
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 50_000_000)
-                        skipToastButtonFocused = true
-                        swipeLog.notice("[tv] skipToastButtonFocused set → true")
-                    }
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    guard !Task.isCancelled, vm.currentToastSegment != nil, !isAnyOverlayVisible else { return }
+                    skipToastButtonFocused = true
+                    swipeLog.notice("[tv] skipToastButtonFocused set → true")
                 } else {
                     skipToastButtonFocused = false
                     if !isAnyOverlayVisible {
@@ -567,14 +544,19 @@ extension PlayerView {
                 swipeLog.notice(
                     "[tv] isAnyOverlayVisible changed → \(overlayVisible) — moreMenu=\(showMoreMenu) quality=\(showQualityPicker) speed=\(showSpeedPicker) sleep=\(showSleepTimerPicker)"
                 )
+                vm.suppressControlsAutoHide = overlayVisible
                 if overlayVisible {
                     // Pause the controls auto-hide timer so transport controls stay
                     // visible behind the overlay while it is open.
                     vm.cancelControlsHide()
                 } else {
-                    // Overlay dismissed — reclaim focus and clear nav state.
+                    // Overlay dismissed — reclaim focus, clear nav state, and resume
+                    // the controls auto-hide timer if controls are visible.
                     highlightedControl = nil
                     playerFocused = true
+                    if vm.controlsVisible {
+                        vm.scheduleControlsHide()
+                    }
                 }
             }
     }
@@ -678,11 +660,13 @@ extension PlayerView {
             }
             #else
             if vm.currentVideoId == video.id {
-                // Spurious appear (e.g. a sheet temporarily covered us) — only resume
-                // if playback was active before the view disappeared, so an intentional
-                // user pause is not overridden (e.g. pause → background → foreground).
+                // Spurious appear (e.g. a sheet or Channel view temporarily covered us) —
+                // only resume playback if it was active before suspend, so an intentional
+                // user pause is preserved while still rebinding remote commands and observers.
                 if vm.wasPlayingBeforeSuspend {
                     vm.resume()
+                } else {
+                    vm.rebindAfterSuspend()
                 }
             } else {
                 vm.load(video: video)

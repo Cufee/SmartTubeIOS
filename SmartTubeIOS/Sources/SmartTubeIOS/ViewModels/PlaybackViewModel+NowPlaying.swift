@@ -74,6 +74,9 @@ extension PlaybackViewModel {
     }
 
     func setupRemoteCommandCenter() {
+        remoteCommandGeneration &+= 1
+        let generation = remoteCommandGeneration
+
         let center = MPRemoteCommandCenter.shared()
         // Remove any existing targets first so this function is safe to call
         // multiple times (e.g. early in loadAsync AND at readyToPlay) without
@@ -87,50 +90,68 @@ extension PlaybackViewModel {
         center.nextTrackCommand.removeTarget(nil)
         center.previousTrackCommand.removeTarget(nil)
 
-        center.playCommand.addTarget { [weak self] _ in
+        // All outer handlers are explicitly @Sendable (nonisolated) because
+        // MediaPlayer's Objective-C API does not guarantee MainActor delivery;
+        // an unannotated closure inside a @MainActor method inherits MainActor
+        // isolation in Swift 6 and traps on _checkExpectedExecutor before the
+        // inner Task runs if delivered off-main.
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget { @Sendable [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                player.rate = Float(settings.playbackSpeed)
-                isPlaying = true
-                updateNowPlayingPlayback()
+                self?.runIfRemoteCommandCurrent(generation) { self?.playFromRemote() }
             }
             return .success
         }
-        center.pauseCommand.addTarget { [weak self] _ in
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget { @Sendable [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.player.pause()
-                self?.isPlaying = false
-                self?.updateNowPlayingPlayback()
+                self?.runIfRemoteCommandCurrent(generation) { self?.pauseFromRemote() }
             }
             return .success
         }
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in self?.togglePlayPause() }
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { @Sendable [weak self] _ in
+            let eventTime = ContinuousClock.now
+            Task { @MainActor [weak self] in
+                self?.runIfRemoteCommandCurrent(generation) {
+                    self?.togglePlayPauseFromRemote(eventTime: eventTime)
+                }
+            }
             return .success
         }
         center.skipForwardCommand.preferredIntervals = [10]
-        center.skipForwardCommand.addTarget { [weak self] event in
+        center.skipForwardCommand.addTarget { @Sendable [weak self] event in
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-            Task { @MainActor [weak self] in self?.seekRelative(seconds: interval) }
+            Task { @MainActor [weak self] in
+                self?.runIfRemoteCommandCurrent(generation) { self?.seekRelative(seconds: interval) }
+            }
             return .success
         }
         center.skipBackwardCommand.preferredIntervals = [10]
-        center.skipBackwardCommand.addTarget { [weak self] event in
+        center.skipBackwardCommand.addTarget { @Sendable [weak self] event in
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-            Task { @MainActor [weak self] in self?.seekRelative(seconds: -interval) }
+            Task { @MainActor [weak self] in
+                self?.runIfRemoteCommandCurrent(generation) { self?.seekRelative(seconds: -interval) }
+            }
             return .success
         }
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        center.changePlaybackPositionCommand.addTarget { @Sendable [weak self] event in
             let position = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime ?? 0
-            Task { @MainActor [weak self] in self?.seek(to: position) }
+            Task { @MainActor [weak self] in
+                self?.runIfRemoteCommandCurrent(generation) { self?.seek(to: position) }
+            }
             return .success
         }
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in self?.playNext() }
+        center.nextTrackCommand.addTarget { @Sendable [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.runIfRemoteCommandCurrent(generation) { self?.playNext() }
+            }
             return .success
         }
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in self?.playPrevious() }
+        center.previousTrackCommand.addTarget { @Sendable [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.runIfRemoteCommandCurrent(generation) { self?.playPrevious() }
+            }
             return .success
         }
     }

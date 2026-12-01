@@ -377,4 +377,166 @@ final class TVFocusChainUITests: XCTestCase {
             "Settings tab bar button must be hittable after scroll-down-then-up — regression for issue #102 / gh-34"
         )
     }
+
+    // MARK: - Remote Play/Pause & Back/Menu regressions
+
+    /// Launches the app with an injected Recommended video and opens it in PlayerView.
+    private func openInjectedRecommendedVideo(id: String = "dQw4w9WgXcQ") {
+        app.terminate()
+        app.launchArguments = [
+            "--uitesting-inject-recommended-ids=\(id)",
+            "--uitesting-disable-sponsorblock",
+        ]
+        app.launch()
+
+        XCTAssertTrue(chipBar.waitForExistence(timeout: 15), "home.chipBar must appear")
+        let recChip = app.buttons.matching(NSPredicate(format: "identifier == 'chip.Recommended'")).firstMatch
+        XCTAssertTrue(recChip.waitForExistence(timeout: 5), "chip.Recommended must exist")
+
+        remote.press(.down)
+        let deadline = Date().addingTimeInterval(5)
+        while !recChip.hasFocus && Date() < deadline {
+            remote.press(.right)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        }
+        XCTAssertTrue(recChip.hasFocus, "chip.Recommended must receive focus")
+        remote.press(.select)
+        XCTAssertTrue(waitForVideoCards(timeout: 15), "Injected Recommended card must appear")
+
+        remote.press(.down)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        remote.press(.select)
+        XCTAssertTrue(titleLabel.waitForExistence(timeout: 15), "Player must open")
+    }
+
+    /// Physical Play/Pause button must pause and resume playback reliably across
+    /// hidden controls, visible controls, and open submenus.
+    func testPlayPauseButtonTogglesPlaybackState() throws {
+        openInjectedRecommendedVideo()
+
+        let playPauseBtn = app.buttons["player.playPauseButton"].firstMatch
+        // Wait for initial stream loading to settle (spinner disappears when AVPlayerItem is ready)
+        // so the first Play/Pause transitions playing → paused without a fixed sleep.
+        let spinnerGone = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"),
+            object: app.activityIndicators.firstMatch
+        )
+        _ = XCTWaiter().wait(for: [spinnerGone], timeout: 10)
+
+        // 1. Controls hidden → Play/Pause pauses and shows controls ("Play" icon).
+        remote.press(.playPause)
+        XCTAssertTrue(playPauseBtn.waitForExistence(timeout: 5), "Controls must appear on Play/Pause")
+        XCTAssertEqual(playPauseBtn.label, "Play", "First Play/Pause press must pause active playback")
+
+        // 2. Controls visible → Play/Pause resumes ("Pause" icon).
+        remote.press(.playPause)
+        let resumed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == 'Pause'"),
+            object: playPauseBtn
+        )
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [resumed], timeout: 5),
+            .completed,
+            "Second Play/Pause press must resume playback"
+        )
+
+        // 3. Open More menu → Play/Pause still pauses playback while menu stays open.
+        remote.press(.up)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        remote.press(.up)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        remote.press(.select)
+        let speedRow = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == 'player.moreMenu.speedRow'"))
+            .firstMatch
+        XCTAssertTrue(speedRow.waitForExistence(timeout: 5), "More menu must open")
+
+        remote.press(.playPause)
+        let pausedBehindMenu = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == 'Play'"),
+            object: playPauseBtn
+        )
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [pausedBehindMenu], timeout: 5),
+            .completed,
+            "Play/Pause must pause playback even while More menu is open"
+        )
+        XCTAssertTrue(speedRow.exists, "More menu must stay open on Play/Pause")
+    }
+
+    /// Back/Menu closes an open submenu without closing the video, and closes the
+    /// video on a single press when no submenu is open (even with controls visible
+    /// and a transport button highlighted).
+    func testMenuClosesSubmenuFirstThenClosesPlayerImmediately() throws {
+        openInjectedRecommendedVideo()
+
+        let speedRow = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == 'player.moreMenu.speedRow'"))
+            .firstMatch
+        let speedPicker = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == 'player.speedPicker'"))
+            .firstMatch
+
+        // 1. Open More menu → open Speed picker → Menu closes Speed picker, video stays open.
+        remote.press(.up)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        remote.press(.up)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        remote.press(.select)
+        XCTAssertTrue(speedRow.waitForExistence(timeout: 5), "More menu must open")
+
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        remote.press(.select)
+        XCTAssertTrue(speedPicker.waitForExistence(timeout: 5), "Speed picker must open")
+
+        remote.press(.menu)
+        let pickerGone = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"),
+            object: speedPicker
+        )
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [pickerGone], timeout: 5),
+            .completed,
+            "Menu must close open Speed picker"
+        )
+        XCTAssertTrue(titleLabel.exists, "Closing Speed picker must keep video open")
+
+        // 2. Open More menu → Menu closes More menu, video stays open.
+        remote.press(.up)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        remote.press(.up)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        remote.press(.select)
+        XCTAssertTrue(speedRow.waitForExistence(timeout: 5), "More menu must re-open")
+
+        remote.press(.menu)
+        let menuGone = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"),
+            object: speedRow
+        )
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [menuGone], timeout: 5),
+            .completed,
+            "Menu must close open More menu"
+        )
+        XCTAssertTrue(titleLabel.exists, "Closing More menu must keep video open")
+
+        // 3. Highlight a transport control (controls visible + highlightedControl != nil) →
+        //    a SINGLE Menu press must close the video immediately.
+        remote.press(.up)
+        let playPauseBtn = app.buttons["player.playPauseButton"].firstMatch
+        XCTAssertTrue(playPauseBtn.waitForExistence(timeout: 5), "Controls HUD must be visible")
+
+        remote.press(.menu)
+        let playerGone = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"),
+            object: titleLabel
+        )
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [playerGone], timeout: 5),
+            .completed,
+            "Single Menu press with controls visible and highlighted must close the video"
+        )
+        XCTAssertTrue(chipBar.waitForExistence(timeout: 5), "Home chip bar must reappear after closing video")
+    }
 }

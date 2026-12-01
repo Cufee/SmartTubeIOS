@@ -1,16 +1,151 @@
 import SmartTubeIOSCore
 import SwiftUI
 
+#if os(tvOS)
+import UIKit
+#endif
+
 // MARK: - PlayerView tvOS extensions
 //
 // All tvOS-specific logic for PlayerView: the control navigation model,
 // the Siri Remote key handlers (tvNextControl / tvActivateControl),
+// window-level Play/Pause interception, Back/Menu action routing,
 // and the custom tvOS progress bar layout.
 // Body modifiers (.focusable, .onMoveCommand, etc.) and stored properties
 // (@FocusState, @State highlightedControl) remain in PlayerView.swift because
 // Swift does not allow stored properties in extensions.
 
 #if os(tvOS)
+
+// MARK: - TVRemotePlayPauseOverlay
+
+/// Window-level UIKit recognizer for the Apple TV remote's physical Play/Pause button.
+///
+/// SwiftUI's `.onPlayPauseCommand` only fires when the attached view (or a focusable
+/// descendant) currently owns tvOS focus, which can drop during navigation transitions,
+/// overlay focus handoffs, or transient toasts. Attaching a `UITapGestureRecognizer`
+/// scoped exclusively to `UIPress.PressType.playPause` (with `allowedTouchTypes = []`)
+/// on the hosting `UIWindow` delivers physical Play/Pause presses regardless of focus
+/// state while leaving touches and all other remote buttons untouched.
+struct TVRemotePlayPauseOverlay: UIViewRepresentable {
+    var isEnabled: Bool
+    var onPlayPause: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> HostView {
+        let view = HostView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
+        view.onWindowChange = { [weak coordinator = context.coordinator] window, hostView in
+            coordinator?.attach(to: window, hostView: hostView)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: HostView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.recognizer?.isEnabled = isEnabled
+        if let window = uiView.window {
+            context.coordinator.attach(to: window, hostView: uiView)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: HostView, coordinator: Coordinator) {
+        uiView.onWindowChange = nil
+        coordinator.detach()
+    }
+
+    final class HostView: UIView {
+        var onWindowChange: ((UIWindow?, HostView) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window, self)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: TVRemotePlayPauseOverlay
+        private(set) weak var window: UIWindow?
+        private(set) weak var hostView: UIView?
+        private(set) var recognizer: UITapGestureRecognizer?
+
+        init(_ parent: TVRemotePlayPauseOverlay) {
+            self.parent = parent
+        }
+
+        func attach(to newWindow: UIWindow?, hostView: UIView) {
+            self.hostView = hostView
+            guard newWindow !== window else {
+                recognizer?.isEnabled = parent.isEnabled
+                return
+            }
+            detach()
+            guard let newWindow else { return }
+            let gr = UITapGestureRecognizer(target: self, action: #selector(handlePlayPause))
+            gr.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
+            gr.allowedTouchTypes = []
+            gr.cancelsTouchesInView = false
+            gr.delaysTouchesBegan = false
+            gr.delaysTouchesEnded = false
+            gr.isEnabled = parent.isEnabled
+            gr.delegate = self
+            newWindow.addGestureRecognizer(gr)
+            window = newWindow
+            recognizer = gr
+        }
+
+        func detach() {
+            if let gr = recognizer {
+                gr.view?.removeGestureRecognizer(gr)
+            }
+            recognizer = nil
+            window = nil
+        }
+
+        private func owningViewController() -> UIViewController? {
+            var responder: UIResponder? = hostView
+            while let next = responder?.next {
+                if let vc = next as? UIViewController { return vc }
+                responder = next
+            }
+            return nil
+        }
+
+        private func isOrDescendsFrom(_ candidate: UIViewController, ancestor: UIViewController) -> Bool {
+            var current: UIViewController? = candidate
+            while let vc = current {
+                if vc === ancestor { return true }
+                current = vc.parent
+            }
+            return false
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard parent.isEnabled, let hostVC = owningViewController() else { return false }
+            var ancestor: UIViewController? = hostVC
+            while let vc = ancestor {
+                if vc.presentedViewController != nil { return false }
+                if let nav = vc.navigationController,
+                    let top = nav.topViewController,
+                    !isOrDescendsFrom(vc, ancestor: top)
+                {
+                    return false
+                }
+                ancestor = vc.parent
+            }
+            return true
+        }
+
+        @objc private func handlePlayPause() {
+            parent.onPlayPause()
+        }
+    }
+}
 
 // MARK: - ConditionalMoveCommand
 
@@ -70,6 +205,70 @@ extension PlayerView {
             case .seekBack, .playPause, .seekForward: true
             default: false
             }
+        }
+    }
+
+    // MARK: - Back / Menu action
+
+    /// Action to perform when the Apple TV Back/Menu button is pressed in `PlayerView`.
+    /// Closes any open submenu first; otherwise closes the current video immediately,
+    /// regardless of whether the transport controls HUD is visible or highlighted.
+    enum TVPlayerBackAction: Equatable {
+        case dismissMoreMenu
+        case dismissQualityPicker
+        case dismissSpeedPicker
+        case dismissSleepTimerPicker
+        case dismissCaptionPicker
+        case dismissAudioTrackPicker
+        case dismissDescriptionSheet
+        case dismissCommentsSheet
+        case closePlayer
+    }
+
+    static func tvBackAction(
+        showMoreMenu: Bool,
+        showQualityPicker: Bool,
+        showSpeedPicker: Bool,
+        showSleepTimerPicker: Bool,
+        showCaptionPicker: Bool,
+        showAudioTrackPicker: Bool,
+        showDescriptionSheet: Bool,
+        showCommentsSheet: Bool
+    ) -> TVPlayerBackAction {
+        if showMoreMenu { return .dismissMoreMenu }
+        if showQualityPicker { return .dismissQualityPicker }
+        if showSpeedPicker { return .dismissSpeedPicker }
+        if showSleepTimerPicker { return .dismissSleepTimerPicker }
+        if showCaptionPicker { return .dismissCaptionPicker }
+        if showAudioTrackPicker { return .dismissAudioTrackPicker }
+        if showDescriptionSheet { return .dismissDescriptionSheet }
+        if showCommentsSheet { return .dismissCommentsSheet }
+        return .closePlayer
+    }
+
+    func handleTVExitCommand() {
+        switch Self.tvBackAction(
+            showMoreMenu: showMoreMenu,
+            showQualityPicker: showQualityPicker,
+            showSpeedPicker: showSpeedPicker,
+            showSleepTimerPicker: showSleepTimerPicker,
+            showCaptionPicker: showCaptionPicker,
+            showAudioTrackPicker: showAudioTrackPicker,
+            showDescriptionSheet: showDescriptionSheet,
+            showCommentsSheet: showCommentsSheet
+        ) {
+        case .dismissMoreMenu: showMoreMenu = false
+        case .dismissQualityPicker: showQualityPicker = false
+        case .dismissSpeedPicker: showSpeedPicker = false
+        case .dismissSleepTimerPicker: showSleepTimerPicker = false
+        case .dismissCaptionPicker: showCaptionPicker = false
+        case .dismissAudioTrackPicker: showAudioTrackPicker = false
+        case .dismissDescriptionSheet: showDescriptionSheet = false
+        case .dismissCommentsSheet: showCommentsSheet = false
+        case .closePlayer:
+            highlightedControl = nil
+            vm.stop()
+            dismiss()
         }
     }
 

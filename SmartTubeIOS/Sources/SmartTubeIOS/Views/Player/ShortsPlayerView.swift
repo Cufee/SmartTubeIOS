@@ -47,6 +47,9 @@ public struct ShortsPlayerView: View {
     /// True while the app is backgrounded — guards onDisappear from calling stop()
     /// when iOS fires it as a side-effect of backgrounding rather than navigation.
     @State var isInBackground = false
+    #if os(tvOS)
+    @State private var isVisible = false
+    #endif
     let api: InnerTubeAPI
 
     public init(videos: [Video], startIndex: Int = 0, api: InnerTubeAPI) {
@@ -126,6 +129,11 @@ public struct ShortsPlayerView: View {
                     PlayerAVLayerView(player: vm.player, videoGravity: .resizeAspectFill)
                         .ignoresSafeArea()
                         .accessibilityHidden(true)
+                    TVRemotePlayPauseOverlay(isEnabled: isVisible) {
+                        vm.handleTVPlayPausePress()
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                     #else
                     Color.black.ignoresSafeArea()
                     #endif
@@ -300,11 +308,25 @@ public struct ShortsPlayerView: View {
             .navigationBarHidden(true)
             .statusBarHidden(true)
             .toolbar(.hidden, for: .tabBar)
+            #elseif os(tvOS)
+            // Attached to the composed root (after all overlays) so Back closes the
+            // Short even when focus is on shorts.backButton inside shortsOverlay.
+            // Let .onDisappear perform the single vm.stop() call.
+            .onExitCommand { dismiss() }
             #endif
             .ignoresSafeArea()
             .onAppear {
+                #if os(tvOS)
+                isVisible = true
+                #endif
                 if vm.currentVideoId == videos[currentIndex].id {
-                    if vm.wasPlayingBeforeSuspend { vm.resume() }
+                    if vm.wasPlayingBeforeSuspend {
+                        vm.resume()
+                    } else {
+                        #if !os(iOS)
+                        vm.rebindAfterSuspend()
+                        #endif
+                    }
                 } else {
                     loadVideo(at: currentIndex)
                 }
@@ -314,6 +336,9 @@ public struct ShortsPlayerView: View {
                 }
             }
             .onDisappear {
+                #if os(tvOS)
+                isVisible = false
+                #endif
                 guard !isInBackground else { return }
                 vm.stop()
                 #if os(iOS)

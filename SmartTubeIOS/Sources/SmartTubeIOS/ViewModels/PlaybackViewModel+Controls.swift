@@ -13,6 +13,9 @@ private let playerLog = CrashlyticsLogger(category: "Player")
 extension PlaybackViewModel {
 
     public func togglePlayPause() {
+        playerLog.debug(
+            "[controls] togglePlayPause — videoEnded=\(self.videoEnded) isPlaying=\(self.isPlaying) rate=\(self.player.rate)"
+        )
         if videoEnded {
             videoEnded = false
             seek(to: 0)
@@ -24,13 +27,110 @@ extension PlaybackViewModel {
             #endif
             return
         }
-        if isPlaying { player.pause() } else { player.rate = Float(settings.playbackSpeed) }
-        isPlaying.toggle()
+        if isPlaying {
+            // Update isPlaying before player.pause() so rateObserver never treats
+            // a user-initiated pause as an unexpected external stall.
+            isPlaying = false
+            player.pause()
+        } else {
+            player.rate = Float(settings.playbackSpeed)
+            isPlaying = true
+        }
         showControls()
         #if canImport(UIKit)
         updateNowPlayingPlayback()
         #endif
     }
+
+    #if os(tvOS)
+    /// Correlates a physical Apple TV Play/Pause toggle one-for-one across UIKit
+    /// (`UIPress.PressType.playPause`) and `MPRemoteCommandCenter` using the event
+    /// receipt timestamps (not async Task execution time).
+    ///
+    /// When a cross-channel toggle arrives within `tvPlayPauseDedupWindow` of a
+    /// pending toggle from the other channel, the echo is absorbed and the pending
+    /// correlation is cleared so subsequent real presses are unaffected. Same-source
+    /// repeats are never suppressed.
+    func shouldProcessTVToggle(
+        from source: TVPlayPauseSource,
+        eventTime: ContinuousClock.Instant = .now
+    ) -> Bool {
+        if let pending = pendingTVToggleEcho, pending.source != source {
+            let delta = eventTime >= pending.time ? eventTime - pending.time : pending.time - eventTime
+            if delta < Self.tvPlayPauseDedupWindow {
+                pendingTVToggleEcho = nil
+                playerLog.debug(
+                    "[controls] absorbing cross-channel Play/Pause toggle echo from \(String(describing: source))")
+                return false
+            }
+        }
+        pendingTVToggleEcho = (source, eventTime)
+        return true
+    }
+
+    /// Handles a physical Siri Remote / keyboard `.playPause` UIPress event on tvOS.
+    public func handleTVPlayPausePress(eventTime: ContinuousClock.Instant = .now) {
+        guard shouldProcessTVToggle(from: .uiPress, eventTime: eventTime) else { return }
+        togglePlayPause()
+    }
+    #endif
+
+    #if canImport(UIKit)
+    /// Returns true if `generation` still matches the active remote command binding.
+    func isRemoteCommandGenerationCurrent(_ generation: Int) -> Bool {
+        remoteCommandGeneration == generation
+    }
+
+    /// Runs a queued `MPRemoteCommandCenter` action only if the command binding
+    /// that scheduled it has not been invalidated by `suspend()`, `stop()`, or a
+    /// newer `setupRemoteCommandCenter()` call.
+    func runIfRemoteCommandCurrent(_ generation: Int, _ action: () -> Void) {
+        guard isRemoteCommandGenerationCurrent(generation) else {
+            playerLog.debug("[controls] dropping stale remote command for generation=\(generation)")
+            return
+        }
+        action()
+    }
+
+    /// Explicit Play command from `MPRemoteCommandCenter` (HDMI-CEC, iPhone Remote,
+    /// Control Center, AirPods). Always honored as an idempotent state transition.
+    func playFromRemote() {
+        #if os(tvOS)
+        pendingTVToggleEcho = nil
+        if videoEnded {
+            videoEnded = false
+            seek(to: 0)
+        }
+        #endif
+        player.rate = Float(settings.playbackSpeed)
+        isPlaying = true
+        #if os(tvOS)
+        showControls()
+        #endif
+        updateNowPlayingPlayback()
+    }
+
+    /// Explicit Pause command from `MPRemoteCommandCenter`. Always honored as an
+    /// idempotent state transition.
+    func pauseFromRemote() {
+        #if os(tvOS)
+        pendingTVToggleEcho = nil
+        #endif
+        isPlaying = false
+        player.pause()
+        #if os(tvOS)
+        showControls()
+        #endif
+        updateNowPlayingPlayback()
+    }
+
+    func togglePlayPauseFromRemote(eventTime: ContinuousClock.Instant = .now) {
+        #if os(tvOS)
+        guard shouldProcessTVToggle(from: .remoteCommandCenter, eventTime: eventTime) else { return }
+        #endif
+        togglePlayPause()
+    }
+    #endif
 
     // MARK: - Scrubbing (slider drag)
 
