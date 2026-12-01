@@ -43,7 +43,11 @@ public struct RootView: View {
             #endif
         }
         .environment(\.isLandscapeLayout, isLandscapeLayout)
-        .onGeometryChange(for: Bool.self) { $0.size.width > $0.size.height } action: { isLandscapeLayout = $0 }
+        .onGeometryChange(for: Bool.self) {
+            $0.size.width > $0.size.height
+        } action: {
+            isLandscapeLayout = $0
+        }
         .tint(store.settings.accentColor.color)
         .preferredColorScheme(store.settings.themeName.colorScheme)
         #if !os(tvOS) && ENABLE_DOWNLOADS
@@ -120,11 +124,64 @@ enum AppSection: String, CaseIterable, Identifiable {
     @MainActor @ViewBuilder
     func destination(api: InnerTubeAPI) -> some View {
         switch self {
-        case .home: HomeView(api: api)
+        case .home: HomeTabRootView(api: api)
         case .search: SearchView()
         case .library: LibraryView()
         case .settings: SettingsView()
         }
+    }
+}
+
+// MARK: - HomeTabRootView
+
+/// Renders whichever screen the user configured as their Home Page in Settings
+/// (the default Home feed, Library, or a chosen playlist). Kept inside the Home
+/// tab's `NavigationStack` so changing `store.settings.homePage` from Settings
+/// only updates the Home tab's root view without rebuilding the enclosing `TabView`.
+private struct HomeTabRootView: View {
+    let api: InnerTubeAPI
+    @Environment(SettingsStore.self) private var store
+
+    var body: some View {
+        switch store.settings.homePage {
+        case .default:
+            HomeView(api: api)
+        case .library:
+            HomeLibraryView(api: api)
+        case .playlist(let id, let title):
+            PlaylistView(playlistId: id, playlistTitle: title, api: api, isRootTab: true)
+                .id(id)
+        }
+    }
+}
+
+/// Gives the Home tab's `LibraryView` its own `BrowseViewModel` so switching between
+/// the Home tab and the Library tab (each with its own selected chip) does not clear
+/// or refetch the other tab's content.
+private struct HomeLibraryView: View {
+    let api: InnerTubeAPI
+    @Environment(AuthService.self) private var auth
+    @Environment(SettingsStore.self) private var store
+    @State private var libraryBrowseVM: BrowseViewModel
+
+    init(api: InnerTubeAPI) {
+        self.api = api
+        _libraryBrowseVM = State(initialValue: BrowseViewModel(api: api))
+    }
+
+    var body: some View {
+        LibraryView()
+            .environment(libraryBrowseVM)
+            .task(id: auth.accessToken) {
+                await api.setAuthToken(auth.accessToken)
+                await libraryBrowseVM.updateAuthToken(auth.accessToken)
+            }
+            .onChange(of: store.settings.enabledSections, initial: true) { _, newSections in
+                libraryBrowseVM.configureSections(newSections)
+            }
+            .onChange(of: store.settings.historyState, initial: true) { _, newState in
+                libraryBrowseVM.updateHistoryEnabled(newState == .enabled)
+            }
     }
 }
 
@@ -297,7 +354,8 @@ struct MainTabView: View {
                 // work there. The standard player plays with the app's own sign-in, so
                 // this one error still falls back to it on iOS.
                 if tosState.vm?.playerError == .signInRequired {
-                    rootLog.notice("[RootView] TOS sign-in required for videoId=\(video.id) — opening the standard player")
+                    rootLog.notice(
+                        "[RootView] TOS sign-in required for videoId=\(video.id) — opening the standard player")
                     tosState.markFallback(videoId: video.id)
                     playerRouter.open(video: video, api: api)
                     return

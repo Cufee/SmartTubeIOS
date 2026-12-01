@@ -190,12 +190,15 @@ struct AppEntry: App {
         .defaultSize(width: 1280, height: 800)
 
         Settings {
-            SettingsView()
-                .environment(authService)
-                .environment(browseViewModel)
-                .environment(settingsStore)
-                .tint(settingsStore.settings.accentColor.color)
-                .frame(minWidth: 480)
+            NavigationStack {
+                SettingsView()
+            }
+            .environment(authService)
+            .environment(browseViewModel)
+            .environment(settingsStore)
+            .environment(\.innerTubeAPI, api)
+            .tint(settingsStore.settings.accentColor.color)
+            .frame(minWidth: 480)
         }
         #elseif os(tvOS)
         // tvOS: no Share Extension, no Settings scene, no App Group pending video.

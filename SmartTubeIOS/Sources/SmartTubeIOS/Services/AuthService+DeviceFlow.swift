@@ -131,6 +131,9 @@ extension AuthService {
             tokenExpiry = Date().addingTimeInterval(exp - 60)
         }
         isSignedIn = accessToken != nil
+        if isSignedIn {
+            sessionGeneration += 1
+        }
         saveToKeychain()
         scheduleProactiveRefresh()
     }

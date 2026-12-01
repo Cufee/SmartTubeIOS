@@ -9,6 +9,7 @@ import SwiftUI
 public struct PlaylistView: View {
     public let playlistId: String
     public let playlistTitle: String
+    public let isRootTab: Bool
 
     @Environment(AuthService.self) private var auth
     @Environment(SettingsStore.self) private var store
@@ -18,28 +19,68 @@ public struct PlaylistView: View {
     @State private var vm: PlaylistViewModel
     @State private var selectedVideo: Video?
     @State private var channelDestination: ChannelDestination?
+    @State private var showSignIn = false
+    @State private var reloadTrigger = 0
+    @State private var handledReloadTrigger = 0
+    @State private var isResolvingAuth = false
     #if os(iOS)
     @Environment(PlayerRouter.self) private var playerRouter
     #endif
 
-    public init(playlistId: String, playlistTitle: String, api: InnerTubeAPI) {
+    public init(playlistId: String, playlistTitle: String, api: InnerTubeAPI, isRootTab: Bool = false) {
         self.playlistId = playlistId
         self.playlistTitle = playlistTitle
+        self.isRootTab = isRootTab
         _vm = State(initialValue: PlaylistViewModel(api: api))
     }
 
+    private var requiresSignIn: Bool {
+        !auth.isSignedIn && (playlistId == "WL" || playlistId == "LL")
+    }
+
+    private var hasMatchingSessionCache: Bool {
+        playlistId == CurrentQueueStore.playlistID || vm.loadedAccountIdentity == auth.accountIdentity
+    }
+
+    private struct LoadKey: Equatable {
+        let playlistId: String
+        let accountIdentity: String
+        let isSignedIn: Bool
+        let reloadTrigger: Int
+    }
+
     public var body: some View {
-        Group {
-            if vm.isLoading && vm.videos.isEmpty {
-                ProgressView("Loading…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if vm.videos.isEmpty {
-                emptyState
-            } else {
-                content
+        VStack(spacing: 0) {
+            #if os(iOS) || os(tvOS)
+            if isRootTab {
+                rootHeaderBar
+                #if os(iOS)
+                Divider()
+                #endif
+            }
+            #endif
+
+            Group {
+                if requiresSignIn {
+                    signInPrompt
+                } else if !hasMatchingSessionCache
+                    || (vm.videos.isEmpty && (vm.isLoading || !vm.hasLoaded || isResolvingAuth))
+                {
+                    ProgressView("Loading…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if vm.videos.isEmpty {
+                    emptyState
+                } else {
+                    content
+                }
             }
         }
+        #if os(iOS) || os(tvOS)
+        .toolbar(isRootTab ? .hidden : .automatic, for: .navigationBar)
+        .navigationTitle(isRootTab ? "" : playlistTitle)
+        #else
         .navigationTitle(playlistTitle)
+        #endif
         .toolbar {
             if playlistId == CurrentQueueStore.playlistID {
                 #if os(iOS) || os(tvOS)
@@ -66,11 +107,32 @@ public struct PlaylistView: View {
                 }
                 #endif
             }
+            #if os(macOS)
+            if playlistId != CurrentQueueStore.playlistID && isRootTab {
+                ToolbarItem {
+                    Button {
+                        reloadTrigger += 1
+                    } label: {
+                        Label("Refresh", systemImage: AppSymbol.refresh)
+                    }
+                    .disabled(requiresSignIn)
+                }
+            }
+            #endif
         }
-        .onAppear {
-            vm.load(playlistId: playlistId)
+        .task(
+            id: LoadKey(
+                playlistId: playlistId,
+                accountIdentity: auth.accountIdentity,
+                isSignedIn: auth.isSignedIn,
+                reloadTrigger: reloadTrigger
+            )
+        ) {
+            let isExplicitRefresh = reloadTrigger != handledReloadTrigger
+            handledReloadTrigger = reloadTrigger
+            await performLoad(refresh: isExplicitRefresh)
         }
-        #if os(tvOS)
+        #if !os(iOS)
         .navigationDestination(item: $selectedVideo) { video in
             PlayerView(video: video, api: api)
         }
@@ -78,36 +140,134 @@ public struct PlaylistView: View {
         .navigationDestination(item: $channelDestination) { dest in
             ChannelView(channelId: dest.channelId)
         }
+        .sheet(isPresented: $showSignIn) {
+            SignInView()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .openChannel)) { note in
             guard let channelId = note.userInfo?["channelId"] as? String, !channelId.isEmpty else { return }
             channelDestination = ChannelDestination(channelId: channelId)
         }
         .alert("Error", isPresented: .constant(vm.error != nil), presenting: vm.error) { _ in
-            Button("Retry") { vm.load(playlistId: playlistId) }
+            Button("Retry") { reloadTrigger += 1 }
             Button("Dismiss", role: .cancel) { vm.error = nil }
         } message: { err in
             Text(err.localizedDescription)
         }
     }
 
+    private func performLoad(refresh: Bool) async {
+        let identity = auth.accountIdentity
+        if requiresSignIn {
+            vm.clear()
+            return
+        }
+        if playlistId == CurrentQueueStore.playlistID {
+            await vm.syncSessionAndLoad(
+                token: nil, accountIdentity: identity, playlistId: playlistId, refresh: refresh
+            )
+            await vm.waitForCurrentLoad()
+            return
+        }
+        // Invalidate stale videos from another account/channel before suspending on token resolution.
+        vm.invalidateIfAccountChanged(identity)
+        let resolvedToken: String?
+        let targetIdentity: String
+        if auth.isSignedIn {
+            isResolvingAuth = true
+            defer { isResolvingAuth = false }
+            do {
+                resolvedToken = try await auth.validAccessToken()
+                guard !Task.isCancelled, auth.accountIdentity == identity else { return }
+                targetIdentity = identity
+            } catch {
+                guard !Task.isCancelled else { return }
+                if !auth.isSignedIn {
+                    // Permanent refresh failure signed the user out.
+                    if requiresSignIn {
+                        vm.clear()
+                        return
+                    }
+                    resolvedToken = nil
+                    targetIdentity = auth.accountIdentity
+                } else {
+                    guard auth.accountIdentity == identity else { return }
+                    vm.failLoad(error: error, accountIdentity: identity, playlistId: playlistId)
+                    return
+                }
+            }
+        } else {
+            resolvedToken = nil
+            targetIdentity = identity
+        }
+        guard !Task.isCancelled, auth.accountIdentity == targetIdentity else { return }
+        await vm.syncSessionAndLoad(
+            token: resolvedToken,
+            accountIdentity: targetIdentity,
+            playlistId: playlistId,
+            refresh: refresh
+        )
+        await vm.waitForCurrentLoad()
+    }
+
+    private func playVideo(_ video: Video) {
+        let captured = displayVideos
+        let startIdx = captured.firstIndex(where: { $0.id == video.id }) ?? 0
+        Task { @MainActor in
+            await CurrentQueueStore.shared.replaceAll(with: captured)
+            let toPlay = await CurrentQueueStore.shared.videoAt(index: startIdx) ?? video
+            #if os(iOS)
+            playerRouter.open(video: toPlay, api: api)
+            #else
+            selectedVideo = toPlay
+            #endif
+        }
+    }
+
+    #if os(iOS) || os(tvOS)
+    private var rootHeaderBar: some View {
+        HStack {
+            Text(playlistTitle.isEmpty ? playlistId : playlistTitle)
+                #if os(tvOS)
+            .font(.title3.weight(.semibold))
+                #else
+            .font(.headline)
+                #endif
+                .lineLimit(1)
+            Spacer()
+            Button {
+                reloadTrigger += 1
+            } label: {
+                #if os(tvOS)
+                Label("Refresh", systemImage: AppSymbol.refresh)
+                    .font(.callout)
+                #else
+                Image(systemName: AppSymbol.refresh)
+                #endif
+            }
+            .disabled(requiresSignIn)
+            .accessibilityLabel("Refresh")
+            .accessibilityIdentifier("home.playlistRefreshButton")
+        }
+        #if os(tvOS)
+        .padding(.horizontal, 48)
+        .padding(.vertical, 12)
+        .focusSection()
+        #else
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        #endif
+    }
+    #endif
+
     private var content: some View {
         ScrollView {
             if store.settings.compactThumbnails {
-
                 LazyVStack(spacing: 0) {
                     ForEach(displayVideos) { video in
                         #if os(tvOS)
                         VideoCardView(
                             video: video, compact: true, currentPlaylistId: playlistId,
-                            onSelect: {
-                                Task { @MainActor in
-                                    let captured = displayVideos
-                                    await CurrentQueueStore.shared.replaceAll(with: captured)
-                                    let startIdx =
-                                        video.playlistIndex ?? captured.firstIndex(where: { $0.id == video.id }) ?? 0
-                                    selectedVideo = await CurrentQueueStore.shared.videoAt(index: startIdx) ?? video
-                                }
-                            }
+                            onSelect: { playVideo(video) }
                         )
                         .padding(.horizontal)
                         .padding(.vertical, 6)
@@ -118,20 +278,7 @@ public struct PlaylistView: View {
                             .padding(.horizontal)
                             .padding(.vertical, 6)
                             .accessibilityIdentifier("video.card.\(video.id)")
-                            .onTapGesture {
-                                #if os(iOS)
-                                Task { @MainActor in
-                                    let captured = displayVideos
-                                    await CurrentQueueStore.shared.replaceAll(with: captured)
-                                    let startIdx =
-                                        video.playlistIndex ?? captured.firstIndex(where: { $0.id == video.id }) ?? 0
-                                    let toPlay = await CurrentQueueStore.shared.videoAt(index: startIdx) ?? video
-                                    playerRouter.open(video: toPlay, api: api)
-                                }
-                                #else
-                                selectedVideo = video
-                                #endif
-                            }
+                            .onTapGesture { playVideo(video) }
                             .onAppear { vm.loadMoreIfNeeded(lastVideo: video) }
                         #endif
                         Divider().padding(.horizontal)
@@ -151,17 +298,7 @@ public struct PlaylistView: View {
                             ForEach(rowVideos) { video in
                                 VideoCardView(
                                     video: video, compact: false, currentPlaylistId: playlistId,
-                                    onSelect: {
-                                        Task { @MainActor in
-                                            let captured = displayVideos
-                                            await CurrentQueueStore.shared.replaceAll(with: captured)
-                                            let startIdx =
-                                                video.playlistIndex ?? captured.firstIndex(where: { $0.id == video.id })
-                                                ?? 0
-                                            selectedVideo =
-                                                await CurrentQueueStore.shared.videoAt(index: startIdx) ?? video
-                                        }
-                                    }
+                                    onSelect: { playVideo(video) }
                                 )
                                 .frame(maxWidth: .infinity)
                                 .accessibilityIdentifier("video.card.\(video.id)")
@@ -188,26 +325,7 @@ public struct PlaylistView: View {
                     ForEach(displayVideos) { video in
                         VideoCardView(video: video, compact: false, currentPlaylistId: playlistId)
                             .accessibilityIdentifier("video.card.\(video.id)")
-                            .onTapGesture {
-                                #if os(iOS)
-                                Task { @MainActor in
-                                    let captured = displayVideos
-                                    await CurrentQueueStore.shared.replaceAll(with: captured)
-                                    let startIdx =
-                                        video.playlistIndex ?? captured.firstIndex(where: { $0.id == video.id }) ?? 0
-                                    let toPlay = await CurrentQueueStore.shared.videoAt(index: startIdx) ?? video
-                                    playerRouter.open(video: toPlay, api: api)
-                                }
-                                #else
-                                Task { @MainActor in
-                                    let captured = displayVideos
-                                    await CurrentQueueStore.shared.replaceAll(with: captured)
-                                    let startIdx =
-                                        video.playlistIndex ?? captured.firstIndex(where: { $0.id == video.id }) ?? 0
-                                    selectedVideo = await CurrentQueueStore.shared.videoAt(index: startIdx) ?? video
-                                }
-                                #endif
-                            }
+                            .onTapGesture { playVideo(video) }
                             .onAppear { vm.loadMoreIfNeeded(lastVideo: video) }
                     }
                 }
@@ -221,11 +339,29 @@ public struct PlaylistView: View {
             }
         }
         .accessibilityIdentifier("playlistView.feed")
-        .refreshable { vm.load(playlistId: playlistId, refresh: true) }
+        .refreshable { await performLoad(refresh: true) }
+        #if os(tvOS)
+        .focusSection()
+        #endif
     }
 
     private var displayVideos: [Video] {
         vm.videos.filter { !store.settings.hideShorts || !$0.isShort }
+    }
+
+    private var signInPrompt: some View {
+        VStack(spacing: 16) {
+            Image(systemName: AppSymbol.personCircleQuestion)
+                .font(.system(size: 60))
+                .foregroundStyle(.secondary)
+            Text("Sign in to see \(playlistTitle.isEmpty ? "this playlist" : playlistTitle)")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("Sign In") { showSignIn = true }
+                .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var emptyState: some View {
@@ -236,6 +372,17 @@ public struct PlaylistView: View {
             Text("No videos in this playlist")
                 .font(.headline)
                 .foregroundStyle(.secondary)
+            if isRootTab {
+                HStack(spacing: 16) {
+                    Button("Refresh") { reloadTrigger += 1 }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(requiresSignIn)
+                    if !auth.isSignedIn {
+                        Button("Sign In") { showSignIn = true }
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

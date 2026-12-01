@@ -44,6 +44,8 @@ public struct AppSettings: Codable {
 
     // MARK: UI
     public var defaultSection: String
+    /// Customizes what screen the Home tab displays on launch and when selected.
+    public var homePage: HomePage
     public var compactThumbnails: Bool
     /// Loads 1280×720 CDN thumbnails instead of the smaller API-provided ones.
     public var highResThumbnails: Bool
@@ -272,6 +274,7 @@ public struct AppSettings: Codable {
         shuffleEnabled = false
         queueShuffleEnabled = false
         defaultSection = BrowseSection.SectionType.home.rawValue
+        homePage = .default
         compactThumbnails = false
         highResThumbnails = false
         hideWatchedVideos = false
@@ -361,6 +364,7 @@ extension AppSettings {
         case shuffleEnabled
         case queueShuffleEnabled
         case defaultSection
+        case homePage
         case compactThumbnails
         case highResThumbnails
         case hideWatchedVideos
@@ -414,6 +418,7 @@ extension AppSettings {
         shuffleEnabled = c.safeDecode(Bool.self, forKey: .shuffleEnabled, default: d.shuffleEnabled)
         queueShuffleEnabled = c.safeDecode(Bool.self, forKey: .queueShuffleEnabled, default: d.queueShuffleEnabled)
         defaultSection = c.safeDecode(String.self, forKey: .defaultSection, default: d.defaultSection)
+        homePage = c.safeDecode(HomePage.self, forKey: .homePage, default: d.homePage)
         compactThumbnails = c.safeDecode(Bool.self, forKey: .compactThumbnails, default: d.compactThumbnails)
         highResThumbnails = c.safeDecode(Bool.self, forKey: .highResThumbnails, default: d.highResThumbnails)
         hideWatchedVideos = c.safeDecode(Bool.self, forKey: .hideWatchedVideos, default: d.hideWatchedVideos)
@@ -431,10 +436,14 @@ extension AppSettings {
         accentColor = c.safeDecode(AccentColorChoice.self, forKey: .accentColor, default: d.accentColor)
         let columns = Self.availableGridColumnCounts
         gridColumnsPortrait = min(
-            max(c.safeDecode(Int.self, forKey: .gridColumnsPortrait, default: d.gridColumnsPortrait), columns.lowerBound),
+            max(
+                c.safeDecode(Int.self, forKey: .gridColumnsPortrait, default: d.gridColumnsPortrait), columns.lowerBound
+            ),
             columns.upperBound)
         gridColumnsLandscape = min(
-            max(c.safeDecode(Int.self, forKey: .gridColumnsLandscape, default: d.gridColumnsLandscape), columns.lowerBound),
+            max(
+                c.safeDecode(Int.self, forKey: .gridColumnsLandscape, default: d.gridColumnsLandscape),
+                columns.lowerBound),
             columns.upperBound)
         enabledSections = c.safeDecode(
             [BrowseSection.SectionType].self, forKey: .enabledSections, default: d.enabledSections)
@@ -458,5 +467,81 @@ extension AppSettings {
         preferH264 = c.safeDecode(Bool.self, forKey: .preferH264, default: d.preferH264)
         iCloudSyncEnabled = c.safeDecode(Bool.self, forKey: .iCloudSyncEnabled, default: d.iCloudSyncEnabled)
         useTOSPlayerOnMac = c.safeDecode(Bool.self, forKey: .useTOSPlayerOnMac, default: d.useTOSPlayerOnMac)
+    }
+}
+
+// MARK: - HomePage
+
+/// Selects which screen opens in the Home tab.
+public enum HomePage: Hashable, Sendable {
+    /// The standard Home feed (`HomeView` with section chips).
+    case `default`
+    /// The Library screen (Subscriptions, History, Playlists, RSS Feeds).
+    case library
+    /// A specific YouTube playlist (e.g. Watch Later or a user playlist).
+    case playlist(id: String, title: String)
+
+    /// Human-readable label shown in Settings and inline headers.
+    public var displayName: String {
+        switch self {
+        case .default:
+            return "Home"
+        case .library:
+            return "Library"
+        case .playlist(let id, let title):
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? id : trimmed
+        }
+    }
+}
+
+extension HomePage: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case playlistId
+        case playlistTitle
+    }
+
+    private enum Kind: String, Codable {
+        case `default`
+        case library
+        case playlist
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(Kind.self, forKey: .kind)
+        switch kind {
+        case .default:
+            self = .default
+        case .library:
+            self = .library
+        case .playlist:
+            let rawId = try container.decode(String.self, forKey: .playlistId)
+            let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .playlistId,
+                    in: container,
+                    debugDescription: "Playlist home page requires a non-empty playlistId"
+                )
+            }
+            let title = (try? container.decodeIfPresent(String.self, forKey: .playlistTitle)) ?? ""
+            self = .playlist(id: id, title: title)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .default:
+            try container.encode(Kind.default, forKey: .kind)
+        case .library:
+            try container.encode(Kind.library, forKey: .kind)
+        case .playlist(let id, let title):
+            try container.encode(Kind.playlist, forKey: .kind)
+            try container.encode(id, forKey: .playlistId)
+            try container.encode(title, forKey: .playlistTitle)
+        }
     }
 }

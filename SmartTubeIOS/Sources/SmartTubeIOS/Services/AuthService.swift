@@ -38,7 +38,18 @@ public final class AuthService {
     public internal(set) var channels: [YouTubeChannel] = []
     /// Selected Brand Account; nil = primary account. Mirrored into ActiveChannel.shared.
     public internal(set) var activePageId: String?
+    /// Increments on sign-in, sign-out, and session reset — stays unchanged across
+    /// routine access-token rotations for the same signed-in account.
+    public internal(set) var sessionGeneration: Int = 0
     public var error: Error?
+
+    /// Stable identity for the active auth session + Brand Account channel.
+    /// Changes on sign-in, sign-out, account replacement, or Brand Account switch,
+    /// while remaining constant across background OAuth access-token refreshes.
+    public var accountIdentity: String {
+        guard isSignedIn else { return "signed-out:\(sessionGeneration)" }
+        return "signed-in:\(sessionGeneration):\(activePageId ?? "primary")"
+    }
 
     /// Non-nil while waiting for the user to enter the code at youtube.com/activate.
     /// `internal(set)` so extension files (e.g. AuthService+DeviceFlow) can clear it.
@@ -240,6 +251,7 @@ public final class AuthService {
         accountAvatarURL = nil
         resetChannels()
         isSignedIn = false
+        sessionGeneration += 1
         pendingActivation = nil
         clearKeychain()
     }
@@ -260,6 +272,7 @@ public final class AuthService {
         accountAvatarURL = nil
         resetChannels()
         isSignedIn = false
+        sessionGeneration += 1
         pendingActivation = nil
     }
 
