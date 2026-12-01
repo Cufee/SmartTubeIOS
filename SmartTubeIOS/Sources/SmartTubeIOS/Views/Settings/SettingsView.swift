@@ -343,6 +343,12 @@ public struct SettingsView: View {
                     .accessibilityIdentifier("settings.disableLiquidGlassToggle")
             }
             #endif
+            NavigationLink {
+                HomePageSettingsView()
+            } label: {
+                LabeledContent("Home Page", value: store.settings.homePage.displayName)
+            }
+            .accessibilityIdentifier("settings.homePageLink")
             NavigationLink("Visible Sections") {
                 SectionsSettingsView()
                     .environment(store)

@@ -152,6 +152,7 @@ enum AppSymbol {
     static let download = "arrow.down.to.line"
     static let watchLater = "clock.badge"
     static let audioOnly = "waveform.circle"
+    static let refresh = "arrow.clockwise"
 
     // MARK: - Status / info
     static let warning = "exclamationmark.triangle.fill"
@@ -168,6 +169,7 @@ enum AppSymbol {
 
     // MARK: - Content
     static let stackLayers = "square.stack"
+    static let playlist = "list.bullet.rectangle"
     static let tvMediabox = "tv.and.mediabox"
     static let tvPlay = "play.tv"
 }
