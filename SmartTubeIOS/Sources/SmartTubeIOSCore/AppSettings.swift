@@ -187,6 +187,13 @@ public struct AppSettings: Codable {
     // given video if the embed reports a fatal error (TOSPlayerStateStore.markFallback
     // — see TOSPlayerView.onFallback).
 
+    // MARK: TV Remote (YouTube Lounge)
+    /// When `true`, SmartTube advertises itself as a YouTube TV Lounge screen so native
+    /// YouTube remotes (YouTube mobile/web apps or compatible Lounge remotes) can pair via
+    /// a 12-digit TV code, cast videos, control playback, and observe playback progress.
+    /// Enabled by default on tvOS; disabled on other platforms.
+    public var tvRemoteEnabled: Bool
+
     // MARK: Schema version
     /// Persisted schema version. Starts at 1 for newly stored settings.
     /// Old JSON lacking this key decodes as 0, signalling a pre-migration store.
@@ -321,6 +328,11 @@ public struct AppSettings: Codable {
         #else
         useTOSPlayerOnMac = false
         #endif
+        #if os(tvOS)
+        tvRemoteEnabled = true
+        #else
+        tvRemoteEnabled = false
+        #endif
         settingsVersion = 1
     }
 }
@@ -395,6 +407,7 @@ extension AppSettings {
         case preferH264
         case iCloudSyncEnabled
         case useTOSPlayerOnMac
+        case tvRemoteEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -467,6 +480,7 @@ extension AppSettings {
         preferH264 = c.safeDecode(Bool.self, forKey: .preferH264, default: d.preferH264)
         iCloudSyncEnabled = c.safeDecode(Bool.self, forKey: .iCloudSyncEnabled, default: d.iCloudSyncEnabled)
         useTOSPlayerOnMac = c.safeDecode(Bool.self, forKey: .useTOSPlayerOnMac, default: d.useTOSPlayerOnMac)
+        tvRemoteEnabled = c.safeDecode(Bool.self, forKey: .tvRemoteEnabled, default: d.tvRemoteEnabled)
     }
 }
 

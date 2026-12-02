@@ -113,10 +113,28 @@ extension PlaybackViewModel {
     }
 
     public func handlePlaybackEnd() {
+        let endedCPN = currentCPN
+        let endedDuration = duration
+        if endedDuration > 0 {
+            // Ensure `currentTime` reflects the finished position so any synchronous
+            // `load(video:)` transition flushes the completed watchtime cleanly.
+            currentTime = endedDuration
+        }
+        if let videoId = currentVideo?.id {
+            onTVRemotePlaybackEvent?(.playbackEnded(videoId: videoId, cpn: endedCPN, duration: endedDuration))
+        }
         if settings.loopEnabled {
-            player.seek(to: .zero)
+            seek(to: 0)
             player.rate = Float(settings.playbackSpeed)
             return
+        }
+        if settings.historyState == .enabled, endedDuration > 0 {
+            Task {
+                // Guard against synchronous autoplay calling `load(video:)` (which swaps
+                // `currentCPN` and flushes the old video via `tracker.transition`).
+                guard self.currentCPN == endedCPN else { return }
+                await self.tracker.checkpoint(position: endedDuration, duration: endedDuration)
+            }
         }
         if let idx = currentVideo?.playlistIndex,
             currentVideo?.playlistId == CurrentQueueStore.playlistID
@@ -165,6 +183,7 @@ extension PlaybackViewModel {
         }
         guard settings.autoplayEnabled, let next = relatedVideos.first else {
             videoEnded = true
+            isPlaying = false
             return
         }
         playerLog.notice("Autoplay: loading next video id=\(next.id)")

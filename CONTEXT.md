@@ -51,6 +51,10 @@ Naming a new module after a concept not listed here requires adding the term in 
 - **Deep link / Pending action** — a *deep link* is an external entry point (share extension,
   Siri, Safari extension, URL scheme) that names a video/channel to open; a *pending action* is
   the queued intent (e.g. "open this video") waiting for the app to be ready to act on it.
+- **Lounge / TV remote** — YouTube's native BindChannel TV pairing protocol
+  (`https://www.youtube.com/api/lounge`, "Link with TV code"), where Apple TV runs as a
+  `LOUNGE_SCREEN` receiver (`LoungeClient`, `TVRemoteCoordinator`) so native YouTube remotes
+  can cast videos, control playback, and observe `nowPlaying`/`onStateChange` state.
 - **Live suite / Smoke suite** — a *Live* UI-test suite hits real YouTube over the network; a
   *Smoke* suite (WS3-T3.4, not yet implemented) is hermetic and stubbed, safe to run on every PR.
 

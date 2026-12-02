@@ -31,9 +31,46 @@ public final class PlaybackViewModel {
 
     // MARK: - State
 
-    public internal(set) var playerInfo: PlayerInfo?
+    public internal(set) var playerInfo: PlayerInfo? {
+        didSet {
+            guard let resolved = playerInfo?.video,
+                !resolved.title.isEmpty,
+                let current = currentVideo,
+                current.id == resolved.id,
+                current.title.isEmpty
+            else { return }
+            var enriched = resolved
+            enriched.playlistId = current.playlistId
+            enriched.playlistIndex = current.playlistIndex
+            currentVideo = enriched
+            if settings.historyState == .enabled {
+                LocalWatchHistoryStore.shared.record(enriched)
+            }
+        }
+    }
     public internal(set) var isLoading: Bool = false {
-        didSet { if !isLoading { retryStatusMessage = nil } }
+        didSet {
+            if !isLoading { retryStatusMessage = nil }
+            if oldValue && !isLoading,
+                !isStopping,
+                !didEmitVideoReadyForCurrentLoad,
+                let videoId = currentVideo?.id,
+                error == nil,
+                player.currentItem?.status == .readyToPlay
+            {
+                didEmitVideoReadyForCurrentLoad = true
+                let effectivePos = savedPositionToRestore ?? currentTime
+                onTVRemotePlaybackEvent?(
+                    .videoReady(
+                        videoId: videoId,
+                        cpn: currentCPN,
+                        position: effectivePos,
+                        duration: duration,
+                        isPlaying: isPlaying
+                    )
+                )
+            }
+        }
     }
     /// Short user-facing message shown under the loading spinner when the player
     /// enters the multi-phase stream-negotiation fallback chain. `nil` while the
@@ -61,18 +98,32 @@ public final class PlaybackViewModel {
     var pendingWrongVideoCheck: Bool = false
     public internal(set) var isPlaying: Bool = false {
         didSet {
-            guard isPlaying, !oldValue else { return }
-            // fix13: Cross-process Darwin notification for regression-test timing.
-            // XCTDarwinNotificationExpectation in WKHLSReplayRegressionUITests receives
-            // this within ~1 ms when readyToPlay fires, bypassing XCTest's ~1.2 s UIKit
-            // modal accessibility-settle delay so hot cycles measure ~0.84 s (readyToPlay
-            // time) instead of ~1.6 s (accessibility overhead).
-            CFNotificationCenterPostNotification(
-                CFNotificationCenterGetDarwinNotifyCenter(),
-                CFNotificationName("com.void.smarttube.player.ready" as CFString),
-                nil, nil, true
-            )
-            checkWrongVideoOnFirstPlay()
+            if isPlaying && !oldValue {
+                // fix13: Cross-process Darwin notification for regression-test timing.
+                // XCTDarwinNotificationExpectation in WKHLSReplayRegressionUITests receives
+                // this within ~1 ms when readyToPlay fires, bypassing XCTest's ~1.2 s UIKit
+                // modal accessibility-settle delay so hot cycles measure ~0.84 s (readyToPlay
+                // time) instead of ~1.6 s (accessibility overhead).
+                CFNotificationCenterPostNotification(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName("com.void.smarttube.player.ready" as CFString),
+                    nil, nil, true
+                )
+                checkWrongVideoOnFirstPlay()
+            }
+            if isPlaying != oldValue, !isLoading, !isStopping, let videoId = currentVideo?.id, !videoEnded {
+                let effectivePos = savedPositionToRestore ?? currentTime
+                onTVRemotePlaybackEvent?(
+                    .stateChanged(
+                        videoId: videoId,
+                        cpn: currentCPN,
+                        isPlaying: isPlaying,
+                        isBuffering: false,
+                        position: effectivePos,
+                        duration: duration
+                    )
+                )
+            }
         }
     }
     public internal(set) var videoEnded: Bool = false
@@ -127,8 +178,20 @@ public final class PlaybackViewModel {
     public var toastMessage: String? = nil
     public internal(set) var relatedVideos: [Video] = []
     public internal(set) var chapters: [Chapter] = []
-    public internal(set) var hasPrevious: Bool = false
-    public internal(set) var hasNext: Bool = false
+    public internal(set) var hasPrevious: Bool = false {
+        didSet {
+            if hasPrevious != oldValue {
+                onTVRemotePlaybackEvent?(.navigationChanged(hasPrevious: hasPrevious, hasNext: hasNext))
+            }
+        }
+    }
+    public internal(set) var hasNext: Bool = false {
+        didSet {
+            if hasNext != oldValue {
+                onTVRemotePlaybackEvent?(.navigationChanged(hasPrevious: hasPrevious, hasNext: hasNext))
+            }
+        }
+    }
     /// The last stream URL handed to AVPlayer (primary or fallback). Stamped onto
     /// Crashlytics non-fatal reports so the exact URL that failed is visible.
     var lastAttemptedStreamURL: URL?
@@ -343,6 +406,18 @@ public final class PlaybackViewModel {
     public static let sleepTimerOptions: [Int] = [15, 30, 45, 60]
     /// Position to seek to once the AVPlayerItem is ready.
     var savedPositionToRestore: TimeInterval? = nil
+    /// Whether the current `load(video:startPosition:)` call received an explicit start
+    /// position (e.g. YouTube Lounge `setPlaylist`), overriding `VideoStateStore` lookup.
+    var hasExplicitStartPosition = false
+    /// Client Playback Nonce for the current video session (shared by `WatchtimeTracker`
+    /// and YouTube Lounge `nowPlaying`/`onStateChange` events).
+    public internal(set) var currentCPN = ""
+    /// Tracks whether `.videoReady` has already been emitted for the current `load()` cycle.
+    var didEmitVideoReadyForCurrentLoad = false
+    /// Suppresses intermediate `.stateChanged` / `.videoReady` notifications while tearing down in `stop()` / `suspend()` / `load()`.
+    var isStopping = false
+    /// Optional observer hooked by `TVRemoteCoordinator` on tvOS to broadcast Lounge state.
+    @ObservationIgnored public var onTVRemotePlaybackEvent: ((TVRemotePlaybackEvent) -> Void)?
     /// Manages watch-history state: position saving, playback-started ping,
     /// and watchtime segment reporting. See WatchtimeTracker.
     var tracker: WatchtimeTracker
@@ -639,3 +714,92 @@ extension PlaybackViewModel: QualityEventHandler {
 }
 
 extension PlaybackViewModel: AudioTrackDelegate {}
+
+// MARK: - TVRemotePlaybackControlling
+
+extension PlaybackViewModel: TVRemotePlaybackControlling {
+    public var currentPlaylistId: String? { currentVideo?.playlistId }
+    public var currentPlaylistIndex: Int? { currentVideo?.playlistIndex }
+    public var currentPlaybackSpeed: Double { settings.playbackSpeed }
+
+    public var remoteVolume: Int {
+        Int((player.volume * 100).rounded())
+    }
+
+    public var isRemoteMuted: Bool {
+        player.isMuted || player.volume <= 0.001
+    }
+
+    public func loadRemoteVideo(_ video: Video, startPosition: TimeInterval?) {
+        load(video: video, startPosition: startPosition)
+    }
+
+    public func playForTVRemote() {
+        #if canImport(UIKit)
+        playFromRemote()
+        #else
+        if videoEnded {
+            videoEnded = false
+            seek(to: 0)
+        }
+        player.rate = Float(settings.playbackSpeed)
+        isPlaying = true
+        showControls()
+        #endif
+    }
+
+    public func pauseForTVRemote() {
+        #if canImport(UIKit)
+        pauseFromRemote()
+        #else
+        isPlaying = false
+        player.pause()
+        showControls()
+        checkpointOnPause()
+        #endif
+    }
+
+    public func seekForTVRemote(to seconds: TimeInterval) {
+        seek(to: max(0, seconds))
+    }
+
+    public func stopForTVRemote() {
+        stop()
+    }
+
+    public func playNextForTVRemote() {
+        playNext()
+    }
+
+    public func playPreviousForTVRemote() {
+        playPrevious()
+    }
+
+    public func setPlaybackSpeedForTVRemote(_ speed: Double) {
+        let clamped = min(max(speed, 0.25), 2.0)
+        settings.playbackSpeed = clamped
+        setPlaybackSpeed(clamped)
+    }
+
+    public func setVolumeForTVRemote(_ volume: Int) {
+        let clamped = min(max(volume, 0), 100)
+        player.volume = Float(clamped) / 100.0
+        player.isMuted = (clamped == 0)
+    }
+
+    public func attachCurrentVideoToQueueIfNeeded(index: Int, hasNext: Bool) {
+        guard var current = currentVideo else { return }
+        current.playlistId = CurrentQueueStore.playlistID
+        current.playlistIndex = index
+        currentVideo = current
+        self.hasNext = hasNext || !relatedVideos.isEmpty
+    }
+
+    public func detachCurrentVideoFromQueue() {
+        guard var current = currentVideo, current.playlistId == CurrentQueueStore.playlistID else { return }
+        current.playlistId = nil
+        current.playlistIndex = nil
+        currentVideo = current
+        hasNext = !relatedVideos.isEmpty
+    }
+}

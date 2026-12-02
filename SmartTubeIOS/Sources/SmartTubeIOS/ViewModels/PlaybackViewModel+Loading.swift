@@ -13,7 +13,7 @@ private let playerLog = CrashlyticsLogger(category: "Player")
 
 extension PlaybackViewModel {
 
-    public func load(video: Video) {
+    public func load(video: Video, startPosition: TimeInterval? = nil) {
         playerLog.notice(
             "[load] load() called — id=\(video.id) currentVideo=\(self.currentVideo?.id ?? "nil") isLoading=\(self.isLoading) player.item=\(self.player.currentItem != nil)"
         )
@@ -32,7 +32,7 @@ extension PlaybackViewModel {
         // SwiftUI can trigger load() multiple times during a single navigation (e.g.
         // selectedVideo binding re-evaluated while a queue autoplay is in flight).
         // Each duplicate spawns its own loadAsync → its own Crashlytics event storm.
-        if currentVideo?.id == video.id, isLoading {
+        if currentVideo?.id == video.id, isLoading, startPosition == nil {
             playerLog.notice("[load] already loading \(video.id) — ignoring duplicate call")
             return
         }
@@ -57,7 +57,10 @@ extension PlaybackViewModel {
         // still .readyToPlay, bypass the entire exhaustiveRetry race (~1.27s saved per hot
         // cycle). Re-activates AVAudioSession, wires end/stall observers, and resumes.
         // Expected: <0.1s in-app → ~0.5s reported (XCTest polling overhead only).
-        if let parked = parkedVideoId,
+        // Bypass when an explicit startPosition is requested (e.g. remote Lounge cast) so
+        // the start position and fresh WatchtimeTracker session always apply.
+        if startPosition == nil,
+            let parked = parkedVideoId,
             parked == video.id,
             let parkedItem = player.currentItem,
             parkedItem.status == .readyToPlay
@@ -120,30 +123,38 @@ extension PlaybackViewModel {
         // Report watchtime for the video being replaced before tearing it down.
         // This is the only opportunity when switching via load() directly (e.g. autoplay),
         // since stop()/suspend() are not called in that path.
+        let nextCPN = InnerTubeAPI.generateCPN()
+        currentCPN = nextCPN
+        hasExplicitStartPosition = (startPosition != nil)
+        savedPositionToRestore = (startPosition ?? 0) > 0 ? startPosition : nil
+        didEmitVideoReadyForCurrentLoad = false
         if settings.historyState == .enabled, duration > 0 {
             let pos = self.currentTime
             let dur = self.duration
             let flush = tracker.transition(
-                to: video.id, cpn: InnerTubeAPI.generateCPN(),
+                to: video.id, cpn: nextCPN,
                 flushPosition: pos, flushDuration: dur)
             Task { await flush() }
         } else {
             tracker.transition(
-                to: video.id, cpn: InnerTubeAPI.generateCPN(),
+                to: video.id, cpn: nextCPN,
                 flushPosition: 0, flushDuration: 0)
         }
 
         // #150: on-device history, kept alongside the account reporting (which YouTube
-        // doesn't always credit for device-code sign-in).
-        if settings.historyState == .enabled {
+        // doesn't always credit for device-code sign-in). Skip empty-title stubs from
+        // Lounge casts — `playerInfo.didSet` records the enriched video once metadata loads.
+        if settings.historyState == .enabled, !video.title.isEmpty {
             LocalWatchHistoryStore.shared.record(video)
         }
 
         // Stop and clear the current item immediately so the previous frame
         // is not visible while the next video is loading.
+        isStopping = true
         player.pause()
         player.replaceCurrentItem(with: nil)
         isPlaying = false
+        isStopping = false
         videoEnded = false
         wasPlayingBeforeSuspend = false
         currentTime = 0
@@ -287,14 +298,17 @@ extension PlaybackViewModel {
             "[suspend] suspend() called — currentVideo=\(self.currentVideo?.id ?? "nil") currentTime=\(Int(self.currentTime))s"
         )
         if settings.historyState == .enabled, duration > 0 {
+            let cpn = currentCPN
             let pos = self.currentTime
             let dur = self.duration
             Task {
+                guard self.currentCPN == cpn else { return }
                 await self.tracker.checkpoint(position: pos, duration: dur)
                 playerLog.notice("Saved position \(Int(pos))s for suspend")
             }
         }
         wasPlayingBeforeSuspend = isPlaying
+        isStopping = true
         player.pause()
         isPlaying = false
         controlsTimer?.cancel()
@@ -321,6 +335,7 @@ extension PlaybackViewModel {
         wkHLSEarlyTaskVideoId = nil
         #endif
         isLoading = false
+        isStopping = false
         suppressControlsAutoHide = false
         #if os(tvOS)
         pendingTVToggleEcho = nil
@@ -770,11 +785,17 @@ extension PlaybackViewModel {
                 sponsorCached = true  // disabled/excluded — no fetch needed in Phase 2
             }
 
-            // Restore saved watch position (mirrors VideoStateController)
-            let savedState = await VideoStateStore.shared.state(for: video.id)
-            if let pos = savedState?.position, pos > 5 {
-                savedPositionToRestore = pos
-                playerLog.notice("Restoring position \(Int(pos))s for \(video.id)")
+            // Restore saved watch position (mirrors VideoStateController), unless an
+            // explicit start position (e.g. Lounge setPlaylist) or in-flight deferred
+            // seekTo already populated `savedPositionToRestore`.
+            if !hasExplicitStartPosition && savedPositionToRestore == nil {
+                let savedState = await VideoStateStore.shared.state(for: video.id)
+                if savedPositionToRestore == nil, let pos = savedState?.position, pos > 5 {
+                    savedPositionToRestore = pos
+                    playerLog.notice("Restoring position \(Int(pos))s for \(video.id)")
+                }
+            } else if let pendingPos = savedPositionToRestore, pendingPos > 0 {
+                playerLog.notice("Applying explicit/deferred start position \(Int(pendingPos))s for \(video.id)")
             }
             // Filter the quality picker to only heights that the HLS manifest actually
             // offers. The iOS player response lists all adaptive CDN formats at every
@@ -1175,6 +1196,7 @@ extension PlaybackViewModel {
                 playerLog.notice(
                     "⚠️ \(error.localizedDescription) from primary client (signed-in user) — routing to exhaustiveRetry for fallback clients"
                 )
+                isLoading = true
                 exhaustiveRetryTask?.cancel()
                 exhaustiveRetryTask = Task { [weak self] in
                     await self?.exhaustiveRetry(video: video, originalError: error)
@@ -1193,13 +1215,16 @@ extension PlaybackViewModel {
         )
         // Save watch position before stopping (mirrors VideoStateController)
         if settings.historyState == .enabled, duration > 0 {
+            let cpn = currentCPN
             let pos = self.currentTime
             let dur = self.duration
             Task {
+                guard self.currentCPN == cpn else { return }
                 await self.tracker.checkpoint(position: pos, duration: dur)
                 playerLog.notice("Saved position \(Int(pos))s for stop")
             }
         }
+        isStopping = true
         player.pause()
         // fix12: Do NOT call player.replaceCurrentItem(with: nil) — keep the AVPlayerItem
         // alive so load() can detect and reuse it if the same video is re-opened within
@@ -1229,6 +1254,8 @@ extension PlaybackViewModel {
         // Reset isLoading immediately so a same-video re-open via play() does not hit
         // the early-return guard in load() before the cancelled task cleans up.
         isLoading = false
+        isStopping = false
+        onTVRemotePlaybackEvent?(.stopped)
         phase2Task?.cancel()
         phase2Task = nil
         prefetchTask?.cancel()
@@ -1487,7 +1514,16 @@ extension PlaybackViewModel {
             resolvedTrackingURLs = cachedTracking
             playerLog.notice("cache HIT: trackingURLs")
         } else {
-            resolvedTrackingURLs = await authTrackingTask?.value ?? info.trackingURLs
+            let authURLs: PlaybackTrackingURLs?
+            if let authTrackingTask {
+                authURLs = await authTrackingTask.value
+            } else {
+                // Fallback playback paths launch Phase 2 without a pre-started authTrackingTask;
+                // fetch account-bound tracking URLs here so native YouTube watch history & progress
+                // still record for videos resolved via AndroidVR / TVEmbedded fallback streams.
+                authURLs = await api.fetchAuthenticatedTrackingURLs(videoId: video.id)
+            }
+            resolvedTrackingURLs = authURLs ?? info.trackingURLs
             await VideoPreloadCache.shared.store(trackingURLs: resolvedTrackingURLs, for: video.id)
         }
         guard !Task.isCancelled else { return }

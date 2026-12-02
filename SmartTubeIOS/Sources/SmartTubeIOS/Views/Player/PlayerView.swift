@@ -16,6 +16,7 @@ import UIKit
 
 public struct PlayerView: View {
     public let video: Video
+    public let initialStartPosition: TimeInterval?
     #if os(iOS)
     @Environment(PlayerStateStore.self) var playerState
     var vm: PlaybackViewModel { playerState.vm }
@@ -26,6 +27,9 @@ public struct PlayerView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(SettingsStore.self) var store
     @Environment(AuthService.self) var authService
+    #if os(tvOS)
+    @Environment(TVRemoteCoordinator.self) var tvRemote: TVRemoteCoordinator?
+    #endif
     #if os(macOS)
     @Environment(BrowseViewModel.self) var browseVM
     #endif
@@ -113,8 +117,9 @@ public struct PlayerView: View {
         #endif
     }
 
-    public init(video: Video, api: InnerTubeAPI) {
+    public init(video: Video, api: InnerTubeAPI, initialStartPosition: TimeInterval? = nil) {
         self.video = video
+        self.initialStartPosition = initialStartPosition
         #if !os(iOS)
         _vm = State(initialValue: PlaybackViewModel(api: api))
         #endif

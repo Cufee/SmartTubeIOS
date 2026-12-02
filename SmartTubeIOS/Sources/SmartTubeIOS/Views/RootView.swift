@@ -414,7 +414,12 @@ struct MainTabView: View {
 struct MainTVTabView: View {
     @State private var searchVM = SearchViewModel()
     @State private var selectedTab: AppSection = .home
+    @State private var tvRemote = TVRemoteCoordinator.shared
     @Environment(\.innerTubeAPI) private var api
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(SettingsStore.self) private var store
+    @Environment(AuthService.self) private var auth
+    @Environment(BrowseViewModel.self) private var browseVM
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -427,8 +432,42 @@ struct MainTVTabView: View {
             }
         }
         .environment(searchVM)
+        .environment(tvRemote)
         .onReceive(NotificationCenter.default.publisher(for: .activeChannelDidChange)) { _ in
             selectedTab = .home
+        }
+        .onChange(of: store.settings.tvRemoteEnabled, initial: true) { _, enabled in
+            tvRemote.setEnabled(enabled)
+        }
+        .onChange(of: auth.accessToken, initial: true) { _, newToken in
+            Task { await VideoPreloadCache.shared.setAuthToken(newToken) }
+        }
+        .onChange(of: auth.sapisid, initial: true) { _, newSAPISID in
+            Task { await VideoPreloadCache.shared.setSAPISID(newSAPISID) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                tvRemote.handleBackground()
+            case .active:
+                tvRemote.handleForeground()
+            default:
+                break
+            }
+        }
+        .fullScreenCover(item: $tvRemote.presentedRemotePlayback) { request in
+            NavigationStack {
+                PlayerView(
+                    video: request.video,
+                    api: api,
+                    initialStartPosition: request.startPosition
+                )
+            }
+            .environment(tvRemote)
+            .environment(store)
+            .environment(auth)
+            .environment(browseVM)
+            .environment(\.innerTubeAPI, api)
         }
     }
 }

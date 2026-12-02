@@ -32,6 +32,7 @@ extension PlaybackViewModel {
             // a user-initiated pause as an unexpected external stall.
             isPlaying = false
             player.pause()
+            checkpointOnPause()
         } else {
             player.rate = Float(settings.playbackSpeed)
             isPlaying = true
@@ -118,6 +119,7 @@ extension PlaybackViewModel {
         #endif
         isPlaying = false
         player.pause()
+        checkpointOnPause()
         #if os(tvOS)
         showControls()
         #endif
@@ -182,16 +184,69 @@ extension PlaybackViewModel {
             "[scrub] commitScrub done — isScrubbing=\(self.isScrubbing) controlsVisible=\(self.controlsVisible)")
     }
 
+    /// Flushes the active watchtime segment to YouTube's native stats API when
+    /// playback pauses so progress is saved immediately even if the TV later sleeps.
+    func checkpointOnPause() {
+        guard settings.historyState == .enabled, duration > 0 else { return }
+        let cpn = currentCPN
+        let pos = currentTime
+        let dur = duration
+        Task {
+            guard self.currentCPN == cpn else { return }
+            await self.tracker.checkpoint(position: pos, duration: dur)
+        }
+    }
+
     /// Issues a seek to the given time. Does NOT show controls — callers that
     /// want the overlay to appear (user-initiated gestures) must call
     /// `showControls()` themselves after this.
     public func seek(to time: TimeInterval) {
+        let clampedTime = max(0, duration > 0 ? min(time, duration) : time)
+        let fromPosition = currentTime
+        if videoEnded, duration <= 0 || clampedTime < duration {
+            videoEnded = false
+        }
+        if settings.historyState == .enabled, duration > 0 {
+            let cpn = currentCPN
+            let dur = duration
+            Task {
+                guard self.currentCPN == cpn else { return }
+                await self.tracker.recordSeek(to: clampedTime, from: fromPosition, duration: dur)
+            }
+        }
+        // If a remote `seekTo` arrives before the AVPlayerItem finishes loading,
+        // retain the requested target so `.readyToPlay` seeks there once ready.
+        // Gate solely on `.readyToPlay` (not `isLoading`) because `.readyToPlay`
+        // handlers invoke `seek(to:)` for resume/startPosition before clearing `isLoading`.
+        if player.currentItem?.status != .readyToPlay {
+            savedPositionToRestore = clampedTime
+            currentTime = clampedTime
+            return
+        }
+        // Update `currentTime` synchronously before `player.seek` completes so
+        // `.videoReady` fired immediately after a `.readyToPlay` restore seek
+        // reports the requested start position rather than 0.
+        currentTime = clampedTime
         player.seek(
-            to: CMTime(seconds: time, preferredTimescale: 600),
+            to: CMTime(seconds: clampedTime, preferredTimescale: 600),
             toleranceBefore: .zero,
             toleranceAfter: .zero
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.currentTime = time }
+        ) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.currentTime = clampedTime
+                if finished, let videoId = self.currentVideo?.id {
+                    self.onTVRemotePlaybackEvent?(
+                        .didSeek(
+                            videoId: videoId,
+                            cpn: self.currentCPN,
+                            position: clampedTime,
+                            duration: self.duration,
+                            isPlaying: self.isPlaying
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -206,6 +261,7 @@ extension PlaybackViewModel {
         if isPlaying {
             player.rate = Float(speed)
         }
+        onTVRemotePlaybackEvent?(.speedChanged(speed))
     }
 
     /// Called when the user begins a long-press on the video surface (controls hidden).

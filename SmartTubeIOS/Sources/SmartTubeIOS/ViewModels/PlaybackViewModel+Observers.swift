@@ -33,6 +33,17 @@ extension PlaybackViewModel {
                 self.checkSponsorSkip(at: seconds)
                 self.updateCaptionCue(for: seconds)
                 if self.statsForNerdsVisible { self.updateStatsSnapshot() }
+                if let videoId = self.currentVideo?.id, self.duration > 0 {
+                    self.onTVRemotePlaybackEvent?(
+                        .progressTick(
+                            videoId: videoId,
+                            cpn: self.currentCPN,
+                            position: seconds,
+                            duration: self.duration,
+                            isPlaying: self.isPlaying
+                        )
+                    )
+                }
                 if self.isPlaying, self.settings.historyState == .enabled, self.duration > 0 {
                     await self.tracker.checkpointIfDue(position: seconds, duration: self.duration)
                 }

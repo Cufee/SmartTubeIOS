@@ -44,11 +44,11 @@ extension PlayerView {
             .buttonStyle(.plain)
             .focusable(false)
             #endif
-            Text(vm.playerInfo?.video.title ?? video.title)
+            Text(vm.playerInfo?.video.title ?? vm.currentVideo?.title ?? video.title)
                 .font(.caption)
                 .opacity(0)  // visually invisible (including emoji), accessible
                 .accessibilityIdentifier("player.titleLabel")
-                .accessibilityLabel(vm.playerInfo?.video.title ?? video.title)
+                .accessibilityLabel(vm.playerInfo?.video.title ?? vm.currentVideo?.title ?? video.title)
                 // macOS AX prunes opacity-0 elements by default — force the element
                 // into the accessibility tree so XCUITest can always read it.
                 .accessibilityHidden(false)
@@ -659,6 +659,17 @@ extension PlayerView {
                 vm.cancelControlsHide()
             }
             #else
+            #if os(tvOS)
+            tvRemote?.registerActivePlayer(vm) {
+                withAnimation(.none) { dismiss() }
+            }
+            #endif
+            // Sync settings, auth, and playback speed before `vm.load` so history
+            // gating and queue prefetch see the live user state on initial load.
+            vm.updateSettings(store.settings)
+            vm.updateAuthToken(authService.accessToken)
+            vm.updateSAPISID(authService.sapisid)
+            vm.setPlaybackSpeed(store.settings.playbackSpeed)
             if vm.currentVideoId == video.id {
                 // Spurious appear (e.g. a sheet or Channel view temporarily covered us) —
                 // only resume playback if it was active before suspend, so an intentional
@@ -668,12 +679,17 @@ extension PlayerView {
                 } else {
                     vm.rebindAfterSuspend()
                 }
+            } else if vm.currentVideoId != nil {
+                // PlayerView already transitioned to a different video in-place (e.g. via
+                // playNext() or a YouTube Lounge remote cast) and returned from a transient cover.
+                if vm.wasPlayingBeforeSuspend {
+                    vm.resume()
+                } else {
+                    vm.rebindAfterSuspend()
+                }
             } else {
-                vm.load(video: video)
+                vm.load(video: video, startPosition: initialStartPosition)
             }
-            vm.setPlaybackSpeed(store.settings.playbackSpeed)
-            vm.updateSettings(store.settings)
-            vm.updateAuthToken(authService.accessToken)
             // UI testing only: force-show controls so the test can find player.nextBtn.
             if ProcessInfo.processInfo.arguments.contains("--uitesting-show-controls") {
                 swipeLog.notice("[PlayerView] --uitesting-show-controls (non-iOS) — showing controls")
@@ -738,6 +754,9 @@ extension PlayerView {
             pipDelegate = nil
             vm.suspend()
             #else
+            #if os(tvOS)
+            tvRemote?.unregisterActivePlayer(vm)
+            #endif
             vm.suspend()
             #endif
         }
@@ -752,6 +771,12 @@ extension PlayerView {
             default:
                 break
             }
+        }
+        .onChange(of: authService.accessToken) { _, newToken in
+            vm.updateAuthToken(newToken)
+        }
+        .onChange(of: authService.sapisid) { _, newSAPISID in
+            vm.updateSAPISID(newSAPISID)
         }
         #if os(iOS)
         // Create the PiP controller the first time the player actually starts

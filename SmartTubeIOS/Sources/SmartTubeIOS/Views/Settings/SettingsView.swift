@@ -14,6 +14,7 @@ public struct SettingsView: View {
     @State private var reportSent = false
     #if os(tvOS)
     @State private var showGithubQR = false
+    @State private var showTVRemote = false
     #endif
     /// #126: whether the current visit to this screen has already passed the PIN
     /// check. Reset to `false` on `.onDisappear` (see body) so leaving and coming back
@@ -34,13 +35,25 @@ public struct SettingsView: View {
             }
         }
         .onDisappear {
+            #if os(tvOS)
+            if store.settings.settingsPINHash != nil, !showTVRemote { isUnlocked = false }
+            #else
             if store.settings.settingsPINHash != nil { isUnlocked = false }
+            #endif
         }
+        #if os(tvOS)
+        .navigationDestination(isPresented: $showTVRemote) {
+            TVRemoteSettingsView()
+        }
+        #endif
     }
 
     private var settingsForm: some View {
         Form {
             accountSection
+            #if os(tvOS)
+            tvRemoteSection
+            #endif
             playerSection
             generalSection
             uiSection
@@ -131,6 +144,29 @@ public struct SettingsView: View {
             }
         }
     }
+
+    #if os(tvOS)
+    // MARK: - TV Remote (YouTube Lounge)
+
+    private var tvRemoteSection: some View {
+        Section("TV Remote") {
+            Button {
+                showTVRemote = true
+            } label: {
+                HStack {
+                    Text("Link with TV Code")
+                    Spacer()
+                    Text(store.settings.tvRemoteEnabled ? "On" : "Off")
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .accessibilityIdentifier(TVRemoteAccessibilityID.settingsLinkRow)
+        }
+    }
+    #endif
 
     // MARK: - Player
 
